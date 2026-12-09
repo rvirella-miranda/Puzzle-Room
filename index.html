@@ -410,6 +410,11 @@ a.btn{text-decoration:none;display:inline-flex;align-items:center}
 .ov{text-decoration:overline}
 .chk-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:6px 12px;margin-top:10px}
 .chk-grid label{display:flex;align-items:center;gap:8px;font-size:15px}
+.gbtn{display:inline-flex;align-items:center;gap:12px;min-height:48px;padding:0 22px;border-radius:999px;border:2px solid var(--ol,#5B5168);background:#fff;color:#1F1F1F;font:inherit;font-size:16px;font-weight:600;cursor:pointer;box-shadow:0 3px 0 var(--sh,#CFC2DD)}
+.gbtn:disabled{opacity:.55;cursor:default}
+.gbtn .glogo{display:grid;place-items:center}
+.altsign{margin-top:16px;font-size:14px;color:var(--muted)}
+.altsign summary{cursor:pointer;text-align:center}
 /* tracking */
 .who{margin:8px 0 0;font-size:14px;color:var(--muted)}
 .who strong{color:var(--ink)}
@@ -509,7 +514,8 @@ body{background-image:linear-gradient(var(--gl) 1px,transparent 1px),linear-grad
 // Leave them blank and the games work without saving anything.
 const TRACKING={
   apiKey:'AIzaSyAb8iCZJyZkUL3RSqeWzHmDd9nzaB0GimA',
-  databaseURL:'https://puzzleroom-745cc-default-rtdb.firebaseio.com'
+  databaseURL:'https://puzzleroom-745cc-default-rtdb.firebaseio.com',
+  authDomain:'puzzleroom-745cc.firebaseapp.com'
 };
 // ============================================================
 // PURE START
@@ -2556,17 +2562,56 @@ async function teacherToken(){
   t={...t,idToken:j.id_token,refreshToken:j.refresh_token,exp:Date.now()+(+j.expires_in)*1000};
   teachMem=t;store.set('wu-teacher',t);return t.idToken;
 }
+function jwtClaims(t){try{const p=t.split('.')[1].replace(/-/g,'+').replace(/_/g,'/');return JSON.parse(decodeURIComponent(escape(atob(p+'='.repeat((4-p.length%4)%4)))));}catch(e){return {};}}
+function saveTeacher(idToken,refreshToken,expiresInSec,email){
+  const c=jwtClaims(idToken);
+  teachMem={idToken,refreshToken,exp:Date.now()+(+expiresInSec||3600)*1000,email:email||c.email||'',uid:c.user_id||c.sub||''};
+  store.set('wu-teacher',teachMem);
+}
 async function teacherSignIn(email,password){
   const r=await fetch(`https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=${encodeURIComponent(TRACKING.apiKey)}`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({email,password,returnSecureToken:true})});
   const j=await r.json().catch(()=>({}));
   if(!r.ok)throw new Error((j.error&&j.error.message)||'Sign-in failed');
-  teachMem={idToken:j.idToken,refreshToken:j.refreshToken,exp:Date.now()+(+j.expiresIn)*1000,email:j.email};
-  store.set('wu-teacher',teachMem);
+  saveTeacher(j.idToken,j.refreshToken,j.expiresIn,j.email);
 }
+// ---- Google sign-in (Firebase Authentication) ----
+let fbReady=null;
+function loadFirebaseAuth(){
+  if(fbReady)return fbReady;
+  const add=src=>new Promise((res,rej)=>{const s=document.createElement('script');s.src=src;s.onload=res;s.onerror=()=>rej(new Error('SDK_LOAD'));document.head.append(s);});
+  const v='10.14.1';
+  fbReady=add(`https://www.gstatic.com/firebasejs/${v}/firebase-app-compat.js`)
+    .then(()=>add(`https://www.gstatic.com/firebasejs/${v}/firebase-auth-compat.js`))
+    .then(()=>{
+      const proj=(TRACKING.databaseURL.match(/https:\/\/([a-z0-9-]+?)(-default-rtdb)?\./)||[])[1]||'';
+      const cfg={apiKey:TRACKING.apiKey,authDomain:TRACKING.authDomain||(proj+'.firebaseapp.com'),databaseURL:TRACKING.databaseURL,projectId:proj};
+      if(!firebase.apps.length)firebase.initializeApp(cfg);
+      return firebase.auth();
+    });
+  fbReady.catch(()=>{fbReady=null;});
+  return fbReady;
+}
+async function teacherGoogleSignIn(){
+  const auth=await loadFirebaseAuth();
+  const prov=new firebase.auth.GoogleAuthProvider();prov.setCustomParameters({prompt:'select_account'});
+  const res=await auth.signInWithPopup(prov);
+  const u=res.user;const tok=await u.getIdToken();
+  saveTeacher(tok,u.refreshToken,3600,u.email);
+}
+function teacherSignOut(){
+  teachMem=null;store.set('wu-teacher',null);
+  if(fbReady)fbReady.then(a=>a.signOut()).catch(()=>{});
+}
+function uidHint(){const t=teachMem||store.get('wu-teacher');return t&&t.uid?` You’re signed in as ${t.email||'this account'}. Its User UID is ${t.uid} — that UID needs to be in your database rules.`:'';}
 function friendlyAuth(m){
   if(/INVALID_LOGIN|INVALID_PASSWORD|EMAIL_NOT_FOUND|INVALID_EMAIL|MISSING_PASSWORD/.test(m))return 'That email or password didn’t work.';
   if(/TOO_MANY/.test(m))return 'Too many tries. Wait a few minutes and try again.';
-  if(/OPERATION_NOT_ALLOWED/.test(m))return 'Email/Password sign-in isn’t turned on in Firebase Authentication yet.';
+  if(/OPERATION_NOT_ALLOWED|operation-not-allowed/.test(m))return 'Google sign-in isn’t turned on yet. In Firebase, go to Authentication › Sign-in method and enable Google.';
+  if(/unauthorized-domain/.test(m))return `This website isn’t on Firebase’s list yet. In Firebase, go to Authentication › Settings › Authorized domains and add ${location.hostname}.`;
+  if(/popup-blocked/.test(m))return 'Your browser blocked the Google sign-in window. Allow pop-ups for this site, then try again.';
+  if(/popup-closed|cancelled-popup/.test(m))return 'The Google sign-in window was closed before you finished. Try again.';
+  if(/SDK_LOAD|network-request-failed/.test(m))return 'Couldn’t reach Google sign-in. Check your internet connection and try again.';
+  if(/account-exists-with-different-credential/.test(m))return 'This email already has a password sign-in. Use “Sign in with email and password instead” below.';
   return 'Sign-in failed: '+m;
 }
 const denied=e=>/HTTP (401|403)/.test(e.message);
@@ -2576,15 +2621,26 @@ function mountTeacher(root){
   teacherToken().then(t=>t?dash():signIn()).catch(()=>signIn());
   return {cleanup:()=>clearInterval(timer)};
   function signIn(msg){
+    const st=h('p',{class:'status warn'},msg||'');
+    const gBtn=h('button',{class:'gbtn',type:'button',disabled:true},
+      h('span',{class:'glogo',html:'<svg viewBox="0 0 48 48" width="20" height="20" aria-hidden="true"><path fill="#EA4335" d="M24 9.5c3.5 0 6.6 1.2 9 3.5l6.7-6.7C35.6 2.4 30.2 0 24 0 14.6 0 6.6 5.4 2.6 13.2l7.8 6.1C12.3 13.6 17.6 9.5 24 9.5z"/><path fill="#4285F4" d="M46.1 24.6c0-1.6-.1-3.1-.4-4.6H24v9h12.4c-.5 2.9-2.2 5.3-4.6 6.9l7.4 5.8c4.3-4 6.9-9.9 6.9-17.1z"/><path fill="#FBBC05" d="M10.4 28.7c-.5-1.4-.8-3-.8-4.7s.3-3.3.8-4.7l-7.8-6.1C1 16.4 0 20.1 0 24s1 7.6 2.6 10.8l7.8-6.1z"/><path fill="#34A853" d="M24 48c6.5 0 11.9-2.1 15.9-5.8l-7.4-5.8c-2.1 1.4-4.8 2.3-8.5 2.3-6.4 0-11.7-4.1-13.6-9.8l-7.8 6.1C6.6 42.6 14.6 48 24 48z"/></svg>'}),
+      h('span',{},'Sign in with Google'));
+    loadFirebaseAuth().then(()=>{gBtn.disabled=false;}).catch(e=>{st.className='status warn';st.textContent=friendlyAuth(e.message);});
+    gBtn.addEventListener('click',async()=>{
+      st.className='status';st.textContent='Signing in…';
+      try{await teacherGoogleSignIn();dash();}
+      catch(e){st.className='status warn';st.textContent=friendlyAuth((e&&(e.code||e.message))||'');}
+    });
     const em=h('input',{class:'field',type:'email',autocomplete:'username',placeholder:'Email','aria-label':'Email'});
     const pw=h('input',{class:'field',type:'password',autocomplete:'current-password',placeholder:'Password','aria-label':'Password'});
-    const st=h('p',{class:'status warn'},msg||'');
     const go=async()=>{st.className='status';st.textContent='Signing in…';
       try{await teacherSignIn(em.value.trim(),pw.value);dash();}catch(e){st.className='status warn';st.textContent=friendlyAuth(e.message);}};
     pw.addEventListener('keydown',e=>{if(e.key==='Enter')go();});
+    const alt=h('details',{class:'altsign'},h('summary',{},'Sign in with email and password instead'),em,pw,
+      h('div',{class:'controls'},h('button',{class:'btn',type:'button',onclick:go},'Sign in')));
     box.replaceChildren(h('div',{class:'panel narrow'},h('h2',{},'Teacher sign-in'),
-      h('p',{class:'muted'},'Use the email and password you added in Firebase Authentication.'),em,pw,
-      h('div',{class:'controls'},h('button',{class:'btn primary',type:'button',onclick:go},'Sign in')),st));
+      h('p',{class:'muted'},'Sign in with your school Google account.'),
+      h('div',{class:'controls'},gBtn),st,alt));
   }
   async function dash(){
     let roster=[];try{roster=await trkLoadRoster();}catch(e){}
@@ -2594,7 +2650,7 @@ function mountTeacher(root){
     const syncWeek=async quiet=>{wkStatus.textContent='Updating weekly leaderboards…';
       try{const r=await rebuildWeek();if(!r){wkStatus.textContent='';return;}
         wkStatus.textContent=`Weekly leaderboards are up to date: ${r.puzzles} finished puzzle${r.puzzles===1?'':'s'} from ${r.students} student${r.students===1?'':'s'} this week.`;}
-      catch(e){wkStatus.textContent=denied(e)?'Couldn’t update the weekly leaderboards. Check that the weekly section is in your database rules.':(quiet?'':'Couldn’t update the weekly leaderboards. Check your connection.');}};
+      catch(e){wkStatus.textContent=denied(e)?'Couldn’t update the weekly leaderboards. Check that the weekly section is in your database rules.'+uidHint():(quiet?'':'Couldn’t update the weekly leaderboards. Check your connection.');}};
     const wkLine=h('div',{class:'wkline'},h('button',{class:'btn',type:'button',onclick:()=>syncWeek(false)},'🔄 Update weekly leaderboards'),wkStatus);
     const cls=h('select',{class:'field','aria-label':'Class'},h('option',{value:''},'All classes'),...roster.map(r=>h('option',{value:r.period},r.period)));
     const gm=h('select',{class:'field','aria-label':'Game'},h('option',{value:''},'All games'),...GAMES.map(g=>h('option',{value:g.id},g.name)),...Object.values(THEMES).flatMap(t=>t.doors.map(d=>h('option',{value:`${t.id}-${d.n}`},`${t.short} ${d.n}: ${d.title}`))));
@@ -2606,7 +2662,7 @@ function mountTeacher(root){
         const tok=await teacherToken();if(!tok){signIn('Please sign in again.');return;}
         const data=await trkFetch(`/submissions/${date.value}.json?auth=${encodeURIComponent(tok)}`);
         rows=Object.values(data||{}).sort((a,b)=>a.ts-b.ts);st.textContent='';draw();
-      }catch(e){st.className='status warn';st.textContent=denied(e)?'Permission denied. Check that your User UID is in the database rules.':'Couldn’t load records. Check your connection and try again.';}
+      }catch(e){st.className='status warn';st.textContent=denied(e)?'Permission denied.'+(uidHint()||' Check that your User UID is in the database rules.'):'Couldn’t load records. Check your connection and try again.';}
     }
     function draw(){
       const f=filtered();const people=new Set(f.map(r=>r.period+'|'+r.name));
@@ -2639,7 +2695,7 @@ function mountTeacher(root){
         h('button',{class:'btn',type:'button',onclick:()=>editRoster(roster)},'Edit class lists'),
         h('button',{class:'btn',type:'button',onclick:()=>editAdvent()},'🎄 Holiday calendar'),
         h('button',{class:'btn',type:'button',onclick:()=>editGeo()},'📐 Geometry settings'),
-        h('button',{class:'btn',type:'button',onclick:()=>{teachMem=null;store.set('wu-teacher',null);signIn();}},'Sign out')),
+        h('button',{class:'btn',type:'button',onclick:()=>{teacherSignOut();signIn();}},'Sign out')),
       h('p',{class:'muted small'},'Today’s records refresh on their own every 20 seconds.'),wkLine,st,out));
     load();
     syncWeek(true);
@@ -2686,7 +2742,7 @@ function mountTeacher(root){
       await trkFetch(`${path}.json?auth=${encodeURIComponent(tok)}`,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(val)});};
     const save=async(fn,okMsg)=>{st.className='status';st.textContent='Saving…';
       try{await fn();st.className='status ok';st.textContent=okMsg;draw();}
-      catch(e){if(e.message==='auth')return;st.className='status warn';st.textContent=denied(e)?'Permission denied. Check that the advent section is in your database rules.':'Couldn’t save. Check your connection and try again.';}};
+      catch(e){if(e.message==='auth')return;st.className='status warn';st.textContent=denied(e)?'Permission denied. Check that the advent section is in your database rules.'+uidHint():'Couldn’t save. Check your connection and try again.';}};
     const setCfg=(c,msg)=>save(async()=>{await put('/advent/config',c);cfg=c;ADV.cfg=c;applyTheme(THEMES[c.theme]);},msg);
     const nextDoor=()=>{const opened=theme().doors.filter(x=>om()['d'+x.n]).map(x=>x.n);const last=opened.length?Math.max(...opened):0;
       return cfg.single?theme().doors.find(x=>x.n>last):theme().doors.find(x=>!om()['d'+x.n]);};
@@ -2776,7 +2832,7 @@ function mountTeacher(root){
       st.className='status';st.textContent='Loading…';
       try{const tok=await teacherToken();if(!tok){signIn('Please sign in again.');return;}
         data=(await trkFetch(`/progress/${themeId}.json?auth=${encodeURIComponent(tok)}`))||{};st.textContent='';draw();
-      }catch(e){st.className='status warn';st.textContent=denied(e)?'Permission denied. Add the progress section to your database rules.':'Couldn’t load progress. Check your connection and try again.';}
+      }catch(e){st.className='status warn';st.textContent=denied(e)?'Permission denied. Add the progress section to your database rules.'+uidHint():'Couldn’t load progress. Check your connection and try again.';}
     }
     cls.addEventListener('change',draw);
     box.replaceChildren(h('div',{class:'panel'},h('h2',{},'Student progress'),h('p',{class:'muted'},t.name),cls,
@@ -2800,7 +2856,7 @@ function mountTeacher(root){
         const val={show:showChk.checked,chapters};
         await trkFetch(`/advent/geo.json?auth=${encodeURIComponent(tok)}`,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(val)});
         ADV.geo=val;st.className='status ok';st.textContent='Geometry settings saved. Students will see the change within a minute.';
-      }catch(e){st.className='status warn';st.textContent=denied(e)?'Permission denied. Check your database rules.':'Couldn’t save. Check your connection and try again.';}
+      }catch(e){st.className='status warn';st.textContent=denied(e)?'Permission denied. Check your database rules.'+uidHint():'Couldn’t save. Check your connection and try again.';}
     };
     box.replaceChildren(h('div',{class:'panel'},h('h2',{},'📐 Geometry settings'),
       h('p',{class:'muted'},'Questions only come from the chapters you check in Geometry for Enjoyment and Challenge, and they use the wording and numbering from your Geometry Theorems handout. Check each chapter as the class finishes it. For example, AAS questions start appearing once Chapter 7 is checked.'),
@@ -2843,7 +2899,7 @@ function mountTeacher(root){
       try{const tok=await teacherToken();if(!tok){signIn('Please sign in again.');return;}
         await trkFetch(`/roster.json?auth=${encodeURIComponent(tok)}`,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});
         st.className='status ok';st.textContent=`Saved ${data.length} class list${data.length===1?'':'s'}.`;
-      }catch(e){st.className='status warn';st.textContent=denied(e)?'Permission denied. Check that your User UID is in the database rules.':'Couldn’t save. Check your connection and try again.';}
+      }catch(e){st.className='status warn';st.textContent=denied(e)?'Permission denied.'+(uidHint()||' Check that your User UID is in the database rules.'):'Couldn’t save. Check your connection and try again.';}
     };
     box.replaceChildren(h('div',{class:'panel'},h('h2',{},'Class lists'),
       h('p',{class:'muted'},'Students choose their class, then their name. First name and last initial works well, like “Ana B.”'),
